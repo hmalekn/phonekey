@@ -1,0 +1,163 @@
+<!doctype html>
+<!--
+  PhoneKey minimal receiver — a complete TV-side client in one HTML file.
+
+  No build step, no framework. It shows how any Smart TV web app (Tizen,
+  webOS, Android TV WebView, console browsers, kiosks) can ask the user's
+  phone for text using PhoneKey protocol v1.
+
+  1. Set RELAY_URL and ENTRY_URL below (or pass ?relay=...&entry=... in the URL).
+  2. Serve this file from an origin listed in the relay's PHONEKEY_ALLOWED_ORIGINS.
+  3. Press "Ask my phone", scan the QR code, type, and submit.
+
+  See docs/building-a-client.md for the full walkthrough.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PhoneKey minimal receiver</title>
+  <!-- Any QR library works. This one exposes a global `qrcode` function. -->
+  <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #10231c; color: #f4f1e8; margin: 0; padding: 48px; }
+    main { max-width: 900px; margin: 0 auto; }
+    label { display: block; margin: 16px 0 6px; font-weight: 600; }
+    input[type=text] { font-size: 20px; padding: 10px 12px; width: 320px; border-radius: 8px; border: 0; }
+    button { font-size: 20px; padding: 12px 22px; border-radius: 10px; border: 0; background: #c6f432; color: #10231c; font-weight: 700; cursor: pointer; margin-top: 20px; }
+    #qr { background: #fff; display: block; width: fit-content; padding: 12px; border-radius: 12px; margin-top: 24px; }
+    #qr:empty { display: none; }
+    #status { margin-top: 20px; font-size: 20px; }
+    #result { margin-top: 12px; font-size: 32px; font-weight: 700; color: #c6f432; word-break: break-all; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Sign in to the TV app</h1>
+  <label for="label">Field label shown on the phone</label>
+  <input id="label" type="text" value="Email address" maxlength="80" />
+  <label><input id="private" type="checkbox" /> Private field (masked + end-to-end encrypted)</label>
+  <button id="ask">Ask my phone</button>
+  <div id="qr"></div>
+  <p><a id="link" href="#" target="_blank" hidden style="color:#c6f432">Open the phone form in a new tab</a></p>
+  <div id="status">Idle</div>
+  <div id="result"></div>
+</main>
+
+<script>
+  // ---- Configuration -------------------------------------------------------
+  const params = new URLSearchParams(location.search);
+  const RELAY_URL = params.get("relay") || "http://localhost:8787";       // PhoneKey relay
+  const ENTRY_URL = params.get("entry") || "http://localhost:3000/enter"; // phone form page
+
+  // ---- Small helpers -------------------------------------------------------
+  const $ = (id) => document.getElementById(id);
+  const setStatus = (text) => { $("status").textContent = text; };
+  const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes)))
+    .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  const unb64url = (text) => {
+    const n = text.replaceAll("-", "+").replaceAll("_", "/");
+    return Uint8Array.from(atob(n + "=".repeat((4 - n.length % 4) % 4)), (c) => c.charCodeAt(0));
+  };
+
+  // ---- Private-field decryption (P-256 ECDH -> HKDF-SHA-256 -> AES-256-GCM) --
+  async function decrypt(envelope, myPrivateKey, sessionId) {
+    const enc = new TextEncoder();
+    const phoneKey = await crypto.subtle.importKey("raw", unb64url(envelope.clientPublicKey), { name: "ECDH", namedCurve: "P-256" }, false, []);
+    const shared = await crypto.subtle.deriveBits({ name: "ECDH", public: phoneKey }, myPrivateKey, 256);
+    const hkdf = await crypto.subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
+    const key = await crypto.subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt: unb64url(envelope.salt), info: enc.encode(`PhoneKey:v1:${sessionId}`) },
+      hkdf, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+    const plain = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: unb64url(envelope.iv), additionalData: enc.encode(`PhoneKey:v1:${sessionId}:encrypted`) },
+      key, unb64url(envelope.ciphertext));
+    return new TextDecoder().decode(plain);
+  }
+
+  // ---- The whole PhoneKey flow --------------------------------------------
+  let socket = null;
+
+  async function askPhone() {
+    socket?.close();
+    $("result").textContent = "";
+    const label = $("label").value.trim();
+    const isPrivate = $("private").checked;
+    const maxLength = 256;
+
+    // Step 1: create a one-time session on the relay.
+    setStatus("Creating request…");
+    const res = await fetch(`${RELAY_URL}/v1/sessions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ttlSeconds: 180 }),
+    });
+    if (!res.ok) return setStatus(`Could not create request (HTTP ${res.status})`);
+    const session = await res.json(); // { sessionId, submitSecret, receiveSecret, expiresAt }
+
+    // Step 2 (private only): make a throwaway key pair; the public half goes in the QR.
+    let keyPair = null;
+    let publicKey = null;
+    if (isPrivate) {
+      keyPair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+      publicKey = b64url(await crypto.subtle.exportKey("raw", keyPair.publicKey));
+    }
+
+    // Step 3: build the phone link. Everything after "#" stays in the phone browser.
+    // Never put session.receiveSecret in this link.
+    const fragment = new URLSearchParams({
+      v: "1", sid: session.sessionId, st: session.submitSecret,
+      label, private: isPrivate ? "1" : "0", max: String(maxLength),
+      ...(publicKey ? { pk: publicKey } : {}),
+    });
+    const phoneUrl = `${ENTRY_URL}#${fragment}`;
+
+    // Step 4: draw the QR code locally (the link never goes to a QR web service).
+    const qr = qrcode(0, "M");
+    qr.addData(phoneUrl);
+    qr.make();
+    $("qr").innerHTML = qr.createSvgTag({ cellSize: 6, margin: 2 });
+    $("link").href = phoneUrl;   // handy for testing on one computer
+    $("link").hidden = false;
+
+    // Step 5: open a WebSocket and prove we are the receiver.
+    socket = new WebSocket(RELAY_URL.replace(/^http/, "ws") + "/v1/events");
+    socket.onopen = () => socket.send(JSON.stringify({
+      type: "authenticate", protocolVersion: 1,
+      sessionId: session.sessionId, receiveSecret: session.receiveSecret,
+    }));
+
+    // Step 6: wait for events.
+    socket.onmessage = async ({ data }) => {
+      const event = JSON.parse(data);
+      if (event.type === "ready") setStatus("Scan the code with your phone camera");
+      if (event.type === "phone_opened") setStatus("Phone connected — waiting for text…");
+      if (event.type === "submission") {
+        try {
+          const env = event.envelope;
+          const value = env.mode === "encrypted" ? await decrypt(env, keyPair.privateKey, session.sessionId) : env.value;
+          if (value.length > maxLength) throw new Error("too long");
+          // Step 7: acknowledge so the phone sees "Sent" and the relay deletes the session.
+          socket.send(JSON.stringify({ type: "acknowledge", submissionId: event.submissionId }));
+          $("qr").innerHTML = "";
+          $("link").hidden = true;
+          setStatus("Received!");
+          $("result").textContent = isPrivate ? "•".repeat(value.length) + "  (decrypted locally)" : value;
+          // Use `value` in your app here, e.g. fill your login form.
+        } catch {
+          setStatus("The value could not be verified.");
+          socket.close();
+        }
+      }
+      if (["expired", "cancelled", "server_closing"].includes(event.type)) {
+        $("qr").innerHTML = "";
+        setStatus(`Request ${event.type}. Press the button to try again.`);
+      }
+    };
+    socket.onerror = () => setStatus("Connection problem — is the relay running and is this origin allowed?");
+  }
+
+  $("ask").addEventListener("click", () => askPhone().catch((e) => setStatus(e.message)));
+</script>
+</body>
+</html>
